@@ -18,10 +18,17 @@ def review_link(task_id: str, url: str) -> str:
     return f'<a href="{html_escape(url)}">{html_escape(task_id)}</a>'
 
 
-def task_listing(task: "Task") -> str:
-    entry = review_link(task.task_id, task.url)
-    if task.assignees:
-        entry += " → " + ", ".join(html_escape(assignee) for assignee in task.assignees)
+def review_request(task_id: str, url: str, assignees: Optional[list[str]] = None, *, reintroduced: bool = False) -> str:
+    entry = review_link(task_id, url)
+    if reintroduced:
+        entry = f"🔁 <b>Reintroduced</b> · {entry}"
+    if assignees:
+        entry += " → " + ", ".join(html_escape(assignee) for assignee in assignees)
+    return entry
+
+
+def task_listing(task: "Task", *, reintroduced: bool = False) -> str:
+    entry = review_request(task.task_id, task.url, task.assignees, reintroduced=reintroduced)
     return f"{entry} (by {html_escape(task.created_by)})"
 
 

@@ -554,6 +554,26 @@ class Database:
             """, (chat_id, *(part for identity in identities for part in identity))).fetchall()
             return [self._row_to_activity(row) for row in rows]
 
+    def get_reintroduced_urls(self, chat_id: int, urls: list[str]) -> set[str]:
+        """Return the supplied URLs whose latest outcome in this chat was a bounce."""
+        requests = [(url, *parsed[1]) for url in urls if (parsed := parse_review_url(url))]
+        if not requests:
+            return set()
+        # Look up each canonical identity in the activity index, keeping the URL used in the message.
+        values = ", ".join(["(?, ?, ?, ?)"] * len(requests))
+        with self._get_connection() as conn:
+            rows = conn.execute(f"""
+                WITH requests(url, host, project, number) AS (VALUES {values})
+                SELECT url FROM requests
+                WHERE (
+                    SELECT outcome FROM review_activity
+                    WHERE chat_id = ? AND review_host = requests.host
+                      AND review_project = requests.project AND review_number = requests.number
+                    ORDER BY completed_at DESC, id DESC LIMIT 1
+                ) = 'bounce'
+            """, (*(part for request in requests for part in request), chat_id))
+            return {row["url"] for row in rows}
+
     @staticmethod
     def _row_to_activity(row: sqlite3.Row) -> ReviewActivity:
         return ReviewActivity(

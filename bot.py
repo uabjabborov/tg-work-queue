@@ -16,7 +16,8 @@ from html import escape as html_escape
 from database import Database, FinishedReview, Task
 from gamification import CheerWriter, approval_cheer, bounce_cheer, queue_wait
 from leaderboard import Identities, build_leaderboard, format_leaderboard, reporting_week
-from presentation import FINISHED_VISIBLE_DAYS, finished_listing, grouped_by_chat, my_reviews, review_link, split_messages, task_listing
+from presentation import (FINISHED_VISIBLE_DAYS, finished_listing, grouped_by_chat, my_reviews, review_link,
+                          review_request, split_messages, task_listing)
 from review_urls import normalize_review_number, parse_review_url
 from scheduler import add_reminder_job, remove_reminder_job, setup_scheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -466,14 +467,12 @@ async def handle_wadd(update: Update, chat_id: int, reviews: list[tuple[str, str
                       created_by_id: int | None = None) -> None:
     """Handle !wadd command - add tasks from one or more MR/PR links."""
     added, existing = [], []
+    reintroduced = db.get_reintroduced_urls(chat_id, [url for _, url, _ in reviews])
     for task_id, url, assignees in reviews:
         if db.add_task(chat_id, task_id, url, assignees, created_by, created_by_id) is None:
             existing.append(task_id)
             continue
-        entry = review_link(task_id, url)
-        if assignees:
-            entry += " → " + ", ".join(html_escape(a) for a in assignees)
-        added.append(entry)
+        added.append(review_request(task_id, url, assignees, reintroduced=url in reintroduced))
         logger.info(f"Added task {task_id} in chat {chat_id}: {url} -> {', '.join(assignees) or 'unassigned'}")
 
     if len(reviews) == 1:
@@ -497,8 +496,8 @@ async def handle_w(update: Update, chat_id: int) -> None:
             parse_mode=ParseMode.HTML)
         return
     
-    response = "\n".join(task_listing(task) for task in tasks)
-    await update.message.reply_text(response, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+    reintroduced = db.get_reintroduced_urls(chat_id, [task.url for task in tasks])
+    await reply_blocks(update, [task_listing(task, reintroduced=task.url in reintroduced) for task in tasks])
 
 
 async def visible_reviews(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: int,
@@ -938,6 +937,7 @@ Examples: <code>!wdone repo/123</code>, <code>!wdone 123</code>, <code>!wdone 1 
 
 <code>!wbounce &lt;PR/MR references&gt;</code>
 Remove tasks with a Changes required comment
+Reviews added back with <code>!wadd</code> after a bounce in this chat show 🔁 <b>Reintroduced</b>.
 Examples: <code>!wbounce repo/123</code>, <code>!wbounce 123</code>, <code>!wbounce 1 2 3</code>, or <code>!wbounce 1-3</code>
 After <code>!wdone</code> or <code>!wbounce</code>, the reviewer privately gets a playful note about their speed or bounce round
 
@@ -1163,16 +1163,18 @@ async def handle_wassign(update: Update, chat_id: int, groups: list[tuple[list[s
         await update.message.reply_text("Could not assign the reviews, so nothing was changed. Please try again later.")
         return
 
+    reintroduced = db.get_reintroduced_urls(chat_id, [task.url for task in updated.values()])
     blocks, gone = [], {}
     for index, resolution in enumerate(resolutions):
         tasks = [updated[task_id] for task_id in resolution.matched if task_id in updated and owner[task_id] == index]
         gone.update((task_id, task) for task_id, task in resolution.matched.items() if task_id not in updated)
         names = ", ".join(html_escape(assignee) for assignee in groups[index][1])
-        if len(tasks) == 1:
-            blocks.append(f"{review_link(tasks[0].task_id, tasks[0].url)} → {names}")
-        elif tasks:
-            blocks.append(f"Assigned {len(tasks)} → {names}:")
-            blocks += [f"• {review_link(task.task_id, task.url)}" for task in tasks]
+        entries = [review_request(task.task_id, task.url, reintroduced=task.url in reintroduced) for task in tasks]
+        if len(entries) == 1:
+            blocks.append(f"{entries[0]} → {names}")
+        elif entries:
+            blocks.append(f"Assigned {len(entries)} → {names}:")
+            blocks += [f"• {entry}" for entry in entries]
     combined = Resolution(missing=[reference for resolution in resolutions for reference in resolution.missing],
                           ambiguous=[item for resolution in resolutions for item in resolution.ambiguous])
     blocks += queue_problem_blocks(combined, list(gone.values()))
