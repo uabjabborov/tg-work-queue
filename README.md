@@ -250,7 +250,7 @@ http://gitlab.example.com/group/backend/-/merge_requests/47
 !wadd http://gitlab.example.com/group/monorepo/-/merge_requests/120 @alice
 
 # Response:
-# 🔁 Reintroduced · monorepo/120 → @alice
+# 🔁 monorepo/120 → @alice
 ```
 
 ### Reminders
@@ -342,7 +342,7 @@ Reminders use 5-part cron expressions in UTC timezone:
 
 Put several links in one `!wadd`, separated by spaces, commas, or new lines. `@username`s assign the links before them on the same line, back to the previous `@username`s, so each line can have its own reviewers and links with no `@username` after them stay unassigned. A line of only `@username`s assigns the line before it. If any link or username is invalid, nothing is added. Links already in the queue are skipped and listed in the reply.
 
-If the last outcome for a PR/MR in this chat was `!wbounce`, the bot marks it **🔁 Reintroduced** when anyone adds it back. The label appears in `!wadd`, `!w`, `!wassign`, and scheduled reminders. After `!wdone`, adding it again leaves it unlabeled.
+If the last outcome for a PR/MR in this chat was `!wbounce`, the bot marks it with 🔁 when anyone adds it back. The emoji appears in `!wadd`, `!w`, `!wassign`, and scheduled reminders. After `!wdone`, adding it again leaves it unlabeled.
 
 ## Private Replies (`!wme`)
 

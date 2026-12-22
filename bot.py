@@ -937,7 +937,7 @@ Examples: <code>!wdone repo/123</code>, <code>!wdone 123</code>, <code>!wdone 1 
 
 <code>!wbounce &lt;PR/MR references&gt;</code>
 Remove tasks with a Changes required comment
-Reviews added back with <code>!wadd</code> after a bounce in this chat show 🔁 <b>Reintroduced</b>.
+Reviews added back with <code>!wadd</code> after a bounce in this chat show 🔁.
 Examples: <code>!wbounce repo/123</code>, <code>!wbounce 123</code>, <code>!wbounce 1 2 3</code>, or <code>!wbounce 1-3</code>
 After <code>!wdone</code> or <code>!wbounce</code>, the reviewer privately gets a playful note about their speed or bounce round
 
