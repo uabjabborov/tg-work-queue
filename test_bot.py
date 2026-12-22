@@ -217,6 +217,44 @@ class QueueReferenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reminder["parse_mode"], "HTML")
         self.assertTrue(reminder["disable_web_page_preview"])
 
+    async def test_reintroduced_label_follows_a_bounced_review_in_the_group(self):
+        self.add_task(url="https://github.com/owner/repo/pull/0120", task_id="repo/0120", created_by="@dave")
+        await self.send_command("!wbounce 120")
+
+        url = "http://GITHUB.COM/owner/repo/pull/120/?view=1&tab=files#comment"
+        fresh = "https://github.com/owner/repo/pull/121"
+        returned = ('🔁 <b>Reintroduced</b> · '
+                    '<a href="http://GITHUB.COM/owner/repo/pull/120/?view=1&amp;tab=files#comment">repo/120</a>')
+        new = f'<a href="{fresh}">repo/121</a>'
+        added = await self.send_command(f"!wadd {url} {fresh} @bob")
+        self.assertEqual(added.args[0], f"<b>Added 2</b>\n{returned} → @bob\n{new} → @bob")
+
+        assigned = await self.send_command("!wassign 120 @alice")
+        self.assertEqual(assigned.args[0], f"{returned} → @alice")
+        listed = await self.send_command("!w")
+        self.assertEqual(listed.args[0], f"{returned} → @alice (by @author)\n{new} → @bob (by @author)")
+        send = AsyncMock()
+        await send_reminder(1, SimpleNamespace(bot=SimpleNamespace(send_message=send)), Database(self.db.db_path))
+        self.assertEqual(send.await_args.kwargs["text"], "<b>📋 Reminder: Pending Reviews</b>\n\n" + listed.args[0])
+
+    async def test_reintroduced_requires_the_latest_outcome_in_this_chat_and_project_to_be_a_bounce(self):
+        url = "https://gitlab.example.com/teams/one/repo/-/merge_requests/120"
+        await self.send_command(f"!wadd {url}")
+        await self.send_command("!wbounce 120")
+        other_chat = await self.send_command(f"!wadd {url}", chat_id=2)
+        self.assertNotIn("Reintroduced", other_chat.args[0])
+        other_project = await self.send_command(f"!wadd {url.replace('/one/', '/two/')}")
+        self.assertNotIn("Reintroduced", other_project.args[0])
+        await self.send_command("!wdone 120")
+
+        for command in ("!wbounce 120", "!wdone 120"):
+            added = await self.send_command(f"!wadd {url}")
+            self.assertEqual(added.args[0], f'🔁 <b>Reintroduced</b> · <a href="{url}">repo/120</a>')
+            await self.send_command(command)
+        added = await self.send_command(f"!wadd {url}")
+        self.assertEqual(added.args[0], f'<a href="{url}">repo/120</a>')
+        self.assertNotIn("Reintroduced", (await self.send_command("!w")).args[0])
+
     async def test_wadd_adds_several_links_with_per_group_assignees(self):
         urls = [f"https://github.com/owner/repo/pull/{number}" for number in (1, 2, 3, 4, 5)]
         self.add_task(task_id="repo/4")
@@ -700,6 +738,9 @@ class WmeCommandTests(unittest.IsolatedAsyncioTestCase):
 
         await self.command(f"!wadd {url}/ @bob")
         self.assertNotIn("need changes", await self.wme_reply())
+        assigned = await self.wme_reply(username="bob", user_id=8)
+        self.assertIn("repo/5", assigned)
+        self.assertNotIn("Reintroduced", assigned)
 
         await self.command("!wbounce 5", username="bob", user_id=8)
         self.assertIn("need changes (1)", await self.wme_reply())
