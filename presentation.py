@@ -21,7 +21,7 @@ def review_link(task_id: str, url: str) -> str:
 def review_request(task_id: str, url: str, assignees: Optional[list[str]] = None, *, reintroduced: bool = False) -> str:
     entry = review_link(task_id, url)
     if reintroduced:
-        entry = f"🔁 <b>Reintroduced</b> · {entry}"
+        entry = f"🔁 {entry}"
     if assignees:
         entry += " → " + ", ".join(html_escape(assignee) for assignee in assignees)
     return entry
