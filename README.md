@@ -95,6 +95,16 @@ Create a `.env` file with your bot token:
 TELEGRAM_BOT_TOKEN=123456789:ABCdefGHIjklMNOpqrsTUVwxyz
 ```
 
+To restrict the bot to **one group or supergroup**, add its negative numeric chat ID to `.env`. Replace this fictional example with the group's ID:
+
+```
+TELEGRAM_ALLOWED_GROUP_ID=-1001234567890
+```
+
+The bot accepts commands in every topic of that group and keeps private replies inside the group. It silently ignores direct messages (including `!wme` and `!wclear`), channels, and all other groups. Only the selected group receives reminders and weekly recaps, including overdue recaps at startup. Other chats' saved data stays intact.
+
+Omit the variable to serve multiple chats as before. An empty or invalid value stops startup. The bot also checks the chat with Telegram before starting its scheduler, so add it to the group first. Restart the process or recreate the container after changing the setting.
+
 Optionally, let Claude write the [reviewer cheers](#reviewer-cheers-wdone--wbounce) (a paid API; without a key, cheers come from the free built-in library):
 
 ```
@@ -345,6 +355,8 @@ Put several links in one `!wadd`, separated by spaces, commas, or new lines. `@u
 If the last outcome for a PR/MR in this chat was `!wbounce`, the bot marks it with 🔁 when anyone adds it back. The emoji appears in `!wadd`, `!w`, `!wassign`, and scheduled reminders. After `!wdone`, adding it again leaves it unlabeled.
 
 ## Private Replies (`!wme`)
+
+Direct-message behavior below applies only when `TELEGRAM_ALLOWED_GROUP_ID` is unset.
 
 `!wme` lists the reviews in the current chat whose assignees include your `@username`. Matching ignores case. Long lists are split across several messages.
 

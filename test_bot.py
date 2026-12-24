@@ -1,5 +1,6 @@
-import sqlite3
 import asyncio
+import os
+import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -51,7 +52,7 @@ class QueueReferenceTests(unittest.IsolatedAsyncioTestCase):
             effective_chat=SimpleNamespace(id=chat_id),
             effective_user=SimpleNamespace(username="author", first_name="Author"),
         )
-        await bot.handle_message(update, None)
+        await bot.handle_message(update, SimpleNamespace(bot_data={"allowed_group_id": None}))
         reply.assert_awaited_once()
         return reply.await_args
 
@@ -209,7 +210,8 @@ class QueueReferenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("[#", listed.args[0])
 
         send_message = AsyncMock()
-        application = SimpleNamespace(bot=SimpleNamespace(send_message=send_message))
+        application = SimpleNamespace(bot=SimpleNamespace(send_message=send_message),
+                                      bot_data={"allowed_group_id": None})
         await send_reminder(1, application, self.db)
         send_message.assert_awaited_once()
         reminder = send_message.await_args.kwargs
@@ -233,7 +235,8 @@ class QueueReferenceTests(unittest.IsolatedAsyncioTestCase):
         listed = await self.send_command("!w")
         self.assertEqual(listed.args[0], f"{returned} → @alice (by @author)\n{new} → @bob (by @author)")
         send = AsyncMock()
-        await send_reminder(1, SimpleNamespace(bot=SimpleNamespace(send_message=send)), Database(self.db.db_path))
+        application = SimpleNamespace(bot=SimpleNamespace(send_message=send), bot_data={"allowed_group_id": None})
+        await send_reminder(1, application, Database(self.db.db_path))
         self.assertEqual(send.await_args.kwargs["text"], "<b>📋 Reminder: Pending Reviews</b>\n\n" + listed.args[0])
 
     async def test_reintroduced_requires_the_latest_outcome_in_this_chat_and_project_to_be_a_bounce(self):
@@ -542,6 +545,28 @@ class QueueReferenceTests(unittest.IsolatedAsyncioTestCase):
 
 
 
+class GroupConfigurationTests(unittest.TestCase):
+    def test_startup_accepts_one_negative_id_or_no_setting(self):
+        for value, expected in [(None, None), ("-1001234567890", -1001234567890)]:
+            with self.subTest(value=value), patch.dict(os.environ, TELEGRAM_BOT_TOKEN="123456:test-token"), \
+                    patch.object(bot.Application, "run_polling", autospec=True) as poll:
+                if value is None:
+                    os.environ.pop("TELEGRAM_ALLOWED_GROUP_ID", None)
+                else:
+                    os.environ["TELEGRAM_ALLOWED_GROUP_ID"] = value
+                bot.main()
+                self.assertEqual(poll.call_args.args[0].bot_data["allowed_group_id"], expected)
+
+    def test_invalid_group_id_stops_startup_before_polling(self):
+        for value in ("", " ", "0", "-0", "123", "@group", "-1,-2", "-1.5", "-1_000"):
+            with self.subTest(value=value), patch.dict(os.environ, TELEGRAM_BOT_TOKEN="123456:test-token",
+                                                      TELEGRAM_ALLOWED_GROUP_ID=value), \
+                    patch.object(bot.Application, "run_polling") as poll:
+                with self.assertRaisesRegex(ValueError, "TELEGRAM_ALLOWED_GROUP_ID"):
+                    bot.main()
+                poll.assert_not_called()
+
+
 class WmeCommandTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         temp_dir = tempfile.TemporaryDirectory()
@@ -591,9 +616,61 @@ class WmeCommandTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def send(self, update, telegram_bot=None):
-        context = SimpleNamespace(bot=telegram_bot or self.make_bot())
+        context = SimpleNamespace(bot=telegram_bot or self.make_bot(), bot_data={"allowed_group_id": None})
         await bot.handle_message(update, context)
         return context.bot
+
+    async def test_restricted_bot_ignores_other_chats_before_routing(self):
+        context = SimpleNamespace(bot=self.make_bot(), bot_data={"allowed_group_id": -1001})
+        for chat_id, kind in [(-1002, "supergroup"), (-42, "group"), (7, "private"), (-1001, "channel")]:
+            for text in ("!w", "!wme", "!wclear all", "!whelp", "!wadd https://github.com/a/b/pull/1",
+                         "!wreminder-set 0 9 * * *", "!wleaderboard-off", "!wdone"):
+                with self.subTest(chat=kind, command=text), \
+                        patch.object(bot, "sender_identity", wraps=bot.sender_identity) as sender, \
+                        patch.object(self.db, "_get_connection", side_effect=AssertionError("Unexpected DB access")):
+                    update = self.make_update(text, chat_id=chat_id, chat_type=kind)
+                    await bot.handle_message(update, context)
+                    sender.assert_not_called()
+                    update.message.reply_text.assert_not_awaited()
+        context.bot.send_message.assert_not_awaited()
+        context.bot.get_chat_member.assert_not_awaited()
+
+    async def test_allowed_group_commands(self):
+        context = SimpleNamespace(bot=self.make_bot(), bot_data={"allowed_group_id": -42}, application=object())
+        commands = (
+            "!whelp", "!wadd https://github.com/owner/repo/pull/42 https://github.com/owner/repo/pull/43",
+            "!wassign 42 @bob", "!w", "!wdone 42", "!wbounce 43", "!wmerged 42",
+            "!wleaderboard", "!wleaderboard last", "!wleaderboard-off", "!wleaderboard-on",
+            "!wreminder-set 0 9 * * *", "!wreminder", "!wreminder-off", "!wreminder-remove",
+        )
+        with patch("scheduler.get_scheduler") as scheduler:
+            for text in commands:
+                with self.subTest(command=text):
+                    reviewer = text in ("!wdone 42", "!wbounce 43")
+                    update = self.make_update(text, chat_id=-42, chat_type="group",
+                                              user_id=8 if reviewer else 7, username="Bob" if reviewer else "Alice")
+                    await bot.handle_message(update, context)
+                    update.message.reply_text.assert_awaited_once()
+            scheduler.return_value.add_job.assert_called_once()
+        self.assertIsNone(self.db.get_reminder(-42))
+        self.assertTrue(self.db.get_leaderboard_settings(-42).enabled)
+        self.assertEqual(self.db.get_tasks(-42), [])
+        await bot.handle_message(self.make_update("!wclear all", chat_id=-42, chat_type="group"), context)
+        self.assertIn("Cleared 1", private_reply(context.bot))
+        self.assertIn("repo/43", private_reply(context.bot))
+
+    async def test_allowed_supergroup_keeps_private_topic_replies(self):
+        context = SimpleNamespace(bot=self.make_bot(), bot_data={"allowed_group_id": -1001})
+        self.add_task(42, ["@alice"], chat_id=-1001)
+        update = self.make_update("!wme", chat_id=-1001, topic=55)
+        await bot.handle_message(update, context)
+        update.message.reply_text.assert_not_awaited()
+        context.bot.send_message.assert_awaited_once()
+        args, kwargs = context.bot.send_message.await_args
+        self.assertEqual(args[0], -1001)
+        self.assertIn("repo/42", args[1])
+        self.assertEqual(kwargs["message_thread_id"], 55)
+        self.assertEqual(kwargs["api_kwargs"], {"ephemeral_message_parameters": {"receiver_user_id": 7}})
 
     async def test_wme_sends_only_the_senders_reviews_as_ephemeral_message(self):
         mine = self.add_task(1, ["@bob", "@alice"])
