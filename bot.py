@@ -83,6 +83,7 @@ REFERENCE_LIST_PATTERN = re.compile(
     re.IGNORECASE)
 
 MEMBER_STATUSES = (ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.MEMBER)
+GROUP_TYPES = (ChatType.GROUP, ChatType.SUPERGROUP)
 # Telegram rate-limits bursts of requests, so check a user's groups a few at a time.
 MEMBERSHIP_CHECK_CONCURRENCY = 5
 
@@ -344,11 +345,16 @@ def sender_identity(update: Update) -> tuple[int | None, str]:
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle incoming messages and route to appropriate command handlers."""
-    if not update.message or not update.message.text:
+    chat = update.effective_chat
+    if not chat or not update.message or not update.message.text:
         return
-    
+
+    allowed_group_id = context.bot_data["allowed_group_id"]
+    if allowed_group_id is not None and (chat.id != allowed_group_id or chat.type not in GROUP_TYPES):
+        return
+
     text = update.message.text.strip()
-    chat_id = update.effective_chat.id
+    chat_id = chat.id
     
     created_by_id, created_by = sender_identity(update)
     
@@ -1184,6 +1190,13 @@ async def handle_wassign(update: Update, chat_id: int, groups: list[tuple[list[s
 
 async def post_init(application: Application) -> None:
     """Start jobs and catch up recaps after the Telegram client is initialized."""
+    allowed_group_id = application.bot_data["allowed_group_id"]
+    if allowed_group_id is not None:
+        # Channels also have negative IDs. Verify the destination before any scheduled sends.
+        chat = await application.bot.get_chat(allowed_group_id)
+        if chat.type not in GROUP_TYPES:
+            raise ValueError("TELEGRAM_ALLOWED_GROUP_ID must identify a group or supergroup")
+        logger.info("Restricted to Telegram group %s", allowed_group_id)
     application.bot_data["scheduler"] = await setup_scheduler(application, db)
 
 
@@ -1201,8 +1214,13 @@ def main() -> None:
         logger.error("TELEGRAM_BOT_TOKEN not set in environment variables")
         raise ValueError("TELEGRAM_BOT_TOKEN environment variable is required")
     
+    group_id = os.getenv("TELEGRAM_ALLOWED_GROUP_ID")
+    if group_id is not None and not re.fullmatch(r"-[1-9][0-9]*", group_id):
+        raise ValueError("TELEGRAM_ALLOWED_GROUP_ID must be a negative integer")
+
     # Create application
     application = Application.builder().token(token).post_init(post_init).post_stop(post_stop).build()
+    application.bot_data["allowed_group_id"] = int(group_id) if group_id is not None else None
     
     # Add message handler for all text messages
     application.add_handler(

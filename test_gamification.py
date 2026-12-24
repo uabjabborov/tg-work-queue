@@ -346,7 +346,8 @@ class BotCheerTests(unittest.IsolatedAsyncioTestCase):
         tasks = []
         application = SimpleNamespace(
             create_task=lambda coroutine, name=None: tasks.append(asyncio.create_task(coroutine)))
-        await bot.handle_message(update, SimpleNamespace(bot=telegram_bot, application=application))
+        context = SimpleNamespace(bot=telegram_bot, application=application, bot_data={"allowed_group_id": None})
+        await bot.handle_message(update, context)
         await asyncio.gather(*tasks)
         return update, telegram_bot
 

@@ -27,6 +27,10 @@ def get_scheduler() -> AsyncIOScheduler:
 
 async def send_reminder(chat_id: int, application: "Application", db: "Database") -> None:
     """Send a reminder message with pending tasks to a chat."""
+    allowed_group_id = application.bot_data["allowed_group_id"]
+    if allowed_group_id is not None and chat_id != allowed_group_id:
+        return
+
     try:
         tasks = db.get_tasks(chat_id)
         
@@ -107,8 +111,13 @@ def remove_reminder_job(chat_id: int) -> None:
 
 
 def load_existing_reminders(application: "Application", db: "Database") -> None:
-    """Load all active reminders from database and schedule them."""
-    reminders = db.get_all_active_reminders()
+    """Schedule enabled reminders for the chats this bot serves."""
+    allowed_group_id = application.bot_data["allowed_group_id"]
+    if allowed_group_id is None:
+        reminders = db.get_all_active_reminders()
+    else:
+        reminder = db.get_reminder(allowed_group_id)
+        reminders = [reminder] if reminder and reminder.enabled else []
     
     for reminder in reminders:
         try:
@@ -132,8 +141,10 @@ async def send_weekly_leaderboards(application: "Application", db: "Database",
                                    now: datetime | None = None) -> None:
     """Deliver the most recent overdue recap to eligible chats, once per reporting week."""
     week, due = most_recent_recap(now)
-    for settings in db.get_active_leaderboard_settings():
-        chat_id = settings.chat_id
+    allowed_group_id = application.bot_data["allowed_group_id"]
+    chat_ids = ([allowed_group_id] if allowed_group_id is not None
+                else [settings.chat_id for settings in db.get_active_leaderboard_settings()])
+    for chat_id in chat_ids:
         try:
             # Recheck after other chats' sends, which may have yielded to a toggle command.
             current = db.get_leaderboard_settings(chat_id)

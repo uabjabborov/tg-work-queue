@@ -15,7 +15,7 @@ from leaderboard import (
     most_recent_recap, reporting_week,
 )
 from review_urls import parse_review_url
-from scheduler import send_weekly_leaderboards, setup_scheduler
+from scheduler import send_reminder, send_weekly_leaderboards, setup_scheduler
 
 with patch.object(Database, "_init_db"):
     import bot
@@ -376,7 +376,50 @@ class RecapTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         super().setUp()
         self.send_message = AsyncMock()
-        self.application = SimpleNamespace(bot=SimpleNamespace(send_message=self.send_message), bot_data={})
+        self.application = SimpleNamespace(bot=SimpleNamespace(send_message=self.send_message),
+                                           bot_data={"allowed_group_id": None})
+
+    async def test_restricted_scheduler_only_loads_and_delivers_to_allowed_group(self):
+        self.application.bot_data["allowed_group_id"] = -1001
+        self.application.bot.get_chat = AsyncMock(return_value=SimpleNamespace(type="supergroup"))
+        for chat_id in (-1001, -1002):
+            self.db.set_reminder(chat_id, "0 9 * * *")
+            self.finish(chat_id=chat_id)
+            self.add(number=121, chat_id=chat_id)
+        scheduler = Mock(running=False)
+        scheduler.get_job.return_value = None
+        with patch.object(bot, "db", self.db), patch("scheduler.get_scheduler", return_value=scheduler), \
+                patch("scheduler.most_recent_recap", return_value=most_recent_recap(DUE)):
+            await bot.post_init(self.application)
+        self.application.bot.get_chat.assert_awaited_once_with(-1001)
+        self.assertEqual([job.kwargs["id"] for job in scheduler.add_job.call_args_list],
+                         ["reminder_-1001", "weekly_leaderboards"])
+        self.send_message.assert_awaited_once()
+        self.assertEqual(self.send_message.await_args.kwargs["chat_id"], -1001)
+        self.assertTrue(self.db.has_leaderboard_delivery(-1001, WEEK_START.date()))
+        self.assertFalse(self.db.has_leaderboard_delivery(-1002, WEEK_START.date()))
+        self.assertTrue(self.db.get_reminder(-1002).enabled)
+
+        self.send_message.reset_mock()
+        await send_weekly_leaderboards(self.application, self.db, DUE)
+        await send_reminder(-1002, self.application, self.db)
+        self.send_message.assert_not_awaited()
+        await send_reminder(-1001, self.application, self.db)
+        self.send_message.assert_awaited_once()
+        self.assertEqual(self.send_message.await_args.kwargs["chat_id"], -1001)
+
+    async def test_disabled_group_reminder_and_recap_stay_disabled(self):
+        self.application.bot_data["allowed_group_id"] = -1001
+        self.finish(chat_id=-1001)
+        self.db.set_reminder(-1001, "0 9 * * *", enabled=False)
+        self.db.set_leaderboard_enabled(-1001, False, ENROLLED)
+        scheduler = Mock(running=False)
+        with patch("scheduler.get_scheduler", return_value=scheduler), \
+                patch("scheduler.most_recent_recap", return_value=most_recent_recap(DUE)):
+            await setup_scheduler(self.application, self.db)
+        scheduler.add_job.assert_called_once()
+        self.assertEqual(scheduler.add_job.call_args.kwargs["id"], "weekly_leaderboards")
+        self.send_message.assert_not_awaited()
 
     async def test_no_early_recap_then_monday_nine_sends_shared_standings(self):
         self.finish()
@@ -551,7 +594,7 @@ class LeaderboardCommandTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase)
             message=SimpleNamespace(text=text, reply_text=reply, sender_chat=object() if anonymous else None),
             effective_chat=SimpleNamespace(id=chat_id), effective_user=user,
         )
-        await bot.handle_message(update, None)
+        await bot.handle_message(update, SimpleNamespace(bot_data={"allowed_group_id": None}))
         reply.assert_awaited_once()
         return reply.await_args
 
@@ -642,8 +685,16 @@ class LeaderboardCommandTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase)
         invalid = await self.command("!wleaderboard next")
         self.assertIn("Usage:", invalid.args[0])
 
+    async def test_channel_configuration_cannot_start_scheduled_deliveries(self):
+        get_chat = AsyncMock(return_value=SimpleNamespace(type="channel"))
+        application = SimpleNamespace(bot_data={"allowed_group_id": -1001}, bot=SimpleNamespace(get_chat=get_chat))
+        with patch.object(bot, "setup_scheduler") as setup:
+            with self.assertRaisesRegex(ValueError, "TELEGRAM_ALLOWED_GROUP_ID"):
+                await bot.post_init(application)
+            setup.assert_not_awaited()
+
     async def test_scheduler_starts_only_from_async_initialized_application_hook(self):
-        application = SimpleNamespace(bot_data={})
+        application = SimpleNamespace(bot_data={"allowed_group_id": None})
         scheduler = Mock(running=True)
         setup = AsyncMock(return_value=scheduler)
         with patch.object(bot, "setup_scheduler", setup):
@@ -669,7 +720,7 @@ class LeaderboardCommandTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase)
         self.assertIs(built_apps[0].post_stop, bot.post_stop)
 
     async def test_real_scheduler_starts_and_stops_on_the_application_event_loop(self):
-        application = SimpleNamespace(bot_data={})
+        application = SimpleNamespace(bot_data={"allowed_group_id": None})
         with patch("scheduler._scheduler", None), \
                 patch("scheduler.send_weekly_leaderboards", new_callable=AsyncMock) as catch_up:
             await bot.post_init(application)
