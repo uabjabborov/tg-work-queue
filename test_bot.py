@@ -322,6 +322,7 @@ class QueueReferenceTests(unittest.IsolatedAsyncioTestCase):
 
         help_reply = await self.send_command("!whelp")
         self.assertIn("PR/MR reference", help_reply.args[0])
+        self.assertIn("!wdone 123 comments", help_reply.args[0])
         self.assertNotIn("#1", help_reply.args[0])
 
         legacy_reply = await self.send_command("!wassign #1")
@@ -372,6 +373,11 @@ class QueueReferenceTests(unittest.IsolatedAsyncioTestCase):
         self.add_task(task_id="repo/2")
         before = self.db.get_tasks(1)
         for text, expected in (("!wdone 1 #2", "Queue numbers such as <code>#2</code>"),
+                               ("!wdone comments", "Usage: <code>!wdone"),
+                               ("!wdone 1 comments 2", "Invalid PR/MR reference <code>comments</code>"),
+                               ("!wdone 1 comments comments", "Invalid PR/MR reference <code>comments</code>"),
+                               ("!wdone 1 #2 comments", "Queue numbers such as <code>#2</code>"),
+                               ("!wbounce 1 comments", "Invalid PR/MR reference <code>comments</code>"),
                                ("!wbounce 1 bad<ref>", "Invalid PR/MR reference <code>bad&lt;ref&gt;</code>"),
                                ("!wassign 1 x/y @alice", "Invalid PR/MR reference <code>x/y</code>"),
                                ("!wdone , ,", "Usage: <code>!wdone"),
@@ -380,6 +386,20 @@ class QueueReferenceTests(unittest.IsolatedAsyncioTestCase):
                 reply = await self.send_command(text)
                 self.assertIn(expected, reply.args[0])
                 self.assertEqual(self.db.get_tasks(1), before)
+
+    async def test_wdone_comments_only_announces_successfully_removed_reviews(self):
+        self.add_task(task_id="repo/1")
+        self.add_task(task_id="repo/2")
+        reply = await self.send_command("!wdone 99 comments")
+        self.assertIn("not found", reply.args[0])
+        self.assertNotIn("💬", reply.args[0])
+
+        reply = await self.send_command("!wdone 1 99 comments")
+        self.assertEqual(reply.args[0], (
+            'Removed <a href="https://github.com/owner/repo/pull/1">repo/1</a> (added by @author)\n'
+            '💬 Approved with comments. Please check the review.\n'
+            'PR/MR reference <code>99</code> not found in this chat. Use <code>!w</code> to see current references.'
+        ))
 
     async def test_wassign_assigns_lists_and_ranges(self):
         for number in (1, 2, 3, 4, 5):
@@ -470,11 +490,14 @@ class QueueReferenceTests(unittest.IsolatedAsyncioTestCase):
                 BEGIN SELECT RAISE(ABORT, 'delete failure'); END
             """)
 
-        with self.assertLogs("bot", level="ERROR"):
-            reply = await self.send_command("!wdone 1 2")
-
-        self.assertEqual(reply.args[0], "Could not remove the reviews, so none were removed. Please try again later.")
-        self.assertEqual(self.db.get_tasks(1), before)
+        for text in ("!wdone 1 2", "!wdone 1 2 comments"):
+            with self.subTest(text=text):
+                with self.assertLogs("bot", level="ERROR"):
+                    reply = await self.send_command(text)
+                self.assertEqual(reply.args[0], "Could not remove the reviews, so none were removed. Please try again later.")
+                self.assertEqual(self.db.get_tasks(1), before)
+                with self.db._get_connection() as conn:
+                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM review_activity").fetchone()[0], 0)
 
     async def test_wassign_list_failure_changes_nothing(self):
         self.add_task(task_id="repo/1")
@@ -805,6 +828,57 @@ class WmeCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("repo/5", await self.wme_reply(username="bob", user_id=8))
         self.assertNotIn("repo/5", await self.wme_reply(username="carol", user_id=9))
         self.assertNotIn("repo/5", await self.wme_reply(chat_id=2))
+
+    async def test_bulk_comments_mark_each_approval_until_merged_or_cleared(self):
+        url = "https://gitlab.example.com/team/api/-/merge_requests/7"
+        await self.command(f"!wadd https://github.com/owner/repo/pull/5 https://github.com/owner/repo/pull/6 {url}")
+        update, _ = await self.command(f"!wdone 5-6,\n{url}?a=1,2 CoMmEnTs", username="bob", user_id=8)
+        public = update.message.reply_text.await_args.args[0]
+        self.assertTrue(public.startswith("Removed 3:"))
+        self.assertEqual(public.count("💬 Approved with comments. Please check the reviews."), 1)
+
+        reply = await self.wme_reply()
+        self.assertIn("Approved, ready to merge (3)", reply)
+        for ref in ("repo/5", "repo/6", "api/7"):
+            self.assertIn(f">{ref}</a> — 💬 approved with comments by @bob on ", reply)
+        self.assertNotIn("💬", await self.wme_reply(username="bob", user_id=8))
+
+        await self.command("!wmerged 5")
+        _, telegram_bot = await self.command("!wclear 6")
+        self.assertIn(">repo/6</a> — 💬 approved with comments", private_reply(telegram_bot))
+        reply = await self.wme_reply()
+        self.assertIn("Approved, ready to merge (1)", reply)
+        self.assertIn(">api/7</a> — 💬 approved with comments", reply)
+
+    async def test_comments_belong_only_to_the_latest_approval(self):
+        url = "https://github.com/owner/repo/pull/5"
+        await self.command(f"!wadd {url}")
+        await self.command("!wdone 5 comments", username="bob", user_id=8)
+        self.assertIn("💬 approved with comments", await self.wme_reply())
+
+        await self.command(f"!wadd {url}")
+        self.assertNotIn("💬", await self.wme_reply())
+        await self.command(f"!wdone {url}#comments", username="bob", user_id=8)
+        reply = await self.wme_reply()
+        self.assertIn(">repo/5</a> — approved by @bob", reply)
+        self.assertNotIn("💬", reply)
+
+    async def test_comments_migration_preserves_old_approvals_and_survives_restart(self):
+        await self.finish((5,))
+        await self.finish((6,), outcome="wbounce")
+        with sqlite3.connect(self.db.db_path) as conn:
+            conn.execute("ALTER TABLE review_activity DROP COLUMN has_comments")
+
+        with patch.object(bot, "db", Database(self.db.db_path)):
+            await self.command("!wadd https://github.com/owner/repo/pull/7")
+            await self.command("!wdone 7 comments", username="bob", user_id=8)
+
+        with patch.object(bot, "db", Database(self.db.db_path)):
+            reply = await self.wme_reply()
+        self.assertIn(">repo/5</a> — approved by @bob", reply)
+        self.assertIn(">repo/6</a> — bounced by @bob", reply)
+        self.assertIn(">repo/7</a> — 💬 approved with comments by @bob", reply)
+        self.assertEqual(reply.count("💬"), 1)
 
     async def test_bounced_review_clears_when_re_added_and_returns_when_bounced_again(self):
         url = "https://github.com/owner/repo/pull/5"

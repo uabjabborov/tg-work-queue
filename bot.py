@@ -94,7 +94,8 @@ WMERGED_USAGE = (
     "<code>!wmerged 55-60</code>, or <code>!wmerged https://github.com/owner/repo/pull/123</code>"
 )
 WDONE_USAGE = (
-    "Usage: <code>!wdone &lt;PR/MR references&gt;</code>\n"
+    "Usage: <code>!wdone &lt;PR/MR references&gt; [comments]</code>\n"
+    "Use <code>!wdone 123 comments</code> if you left non-blocking feedback.\n"
     "Examples: <code>!wdone repo/123</code>, <code>!wdone 123</code>, <code>!wdone 1 2 3 4</code>, "
     "<code>!wdone 1...4</code>, or <code>!wdone https://github.com/owner/repo/pull/123</code>"
 )
@@ -757,18 +758,21 @@ async def private_reply_failure(context: ContextTypes.DEFAULT_TYPE, chat_id: int
 
 
 async def handle_wdone(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int, args: str) -> None:
-    """Handle !wdone command - remove tasks by PR/MR reference, number, or number range."""
-    await handle_remove_tasks(update, context, chat_id, args, outcome="done", usage=WDONE_USAGE)
+    """Approve reviews, optionally flagging non-blocking comments on all of them."""
+    marker = re.search(r"(?:^|\s)comments$", args, re.IGNORECASE)
+    if marker:
+        args = args[:marker.start()]
+    await handle_remove_tasks(update, context, chat_id, args, outcome="done", usage=WDONE_USAGE,
+                              has_comments=marker is not None)
 
 
 async def handle_wbounce(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int, args: str) -> None:
     """Handle !wbounce command - remove tasks that require changes."""
-    await handle_remove_tasks(update, context, chat_id, args, outcome="bounce", usage=WBOUNCE_USAGE,
-                              comment="Changes required.")
+    await handle_remove_tasks(update, context, chat_id, args, outcome="bounce", usage=WBOUNCE_USAGE)
 
 
 async def handle_remove_tasks(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int, args: str,
-                              outcome: str, usage: str, comment: Optional[str] = None) -> None:
+                              outcome: str, usage: str, *, has_comments: bool = False) -> None:
     """Remove the referenced tasks in one transaction and report what was removed and what wasn't."""
     references = split_references(args)
     if not references:
@@ -791,7 +795,8 @@ async def handle_remove_tasks(update: Update, context: ContextTypes.DEFAULT_TYPE
     tasks = list(resolution.matched.values())
     completed_by_id, completed_by = sender_identity(update)
     try:
-        removed = db.complete_tasks(chat_id, [task.id for task in tasks], outcome, completed_by, completed_by_id)
+        removed = db.complete_tasks(chat_id, [task.id for task in tasks], outcome, completed_by, completed_by_id,
+                                    has_comments=has_comments)
     except Exception:
         logger.exception("Could not complete reviews %s in chat %s", [task.task_id for task in tasks], chat_id)
         await update.message.reply_text(
@@ -806,8 +811,11 @@ async def handle_remove_tasks(update: Update, context: ContextTypes.DEFAULT_TYPE
     elif removed:
         blocks.append(f"Removed {len(removed)}:")
         blocks += [f"• {review_link(task.task_id, task.url)} (added by {html_escape(task.created_by)})" for task in removed]
-    if removed and comment:
-        blocks.append(html_escape(comment))
+    if removed and outcome == "bounce":
+        blocks.append("Changes required.")
+    elif removed and has_comments:
+        noun = "review" if len(removed) == 1 else "reviews"
+        blocks.append(f"💬 Approved with comments. Please check the {noun}.")
     blocks += queue_problem_blocks(resolution, [task for task in tasks if task.id not in removed_ids])
     now = datetime.now(timezone.utc)
     celebration = empty_queue_celebration(chat_id, removed, completed_by_id, completed_by, now) if removed else None
@@ -937,8 +945,9 @@ Examples: <code>!wmerged 123</code>, <code>!wmerged 55 67</code>, or <code>!wmer
 Clear your approved or bounced PRs/MRs from <code>!wme</code> (only you see the reply; the bot must be a group admin)
 Examples: <code>!wclear 55 67 88</code>, <code>!wclear 55-100</code>, or <code>!wclear all</code>
 
-<code>!wdone &lt;PR/MR references&gt;</code>
-Remove completed tasks by PR/MR reference, URL, unambiguous PR/MR number, or number range
+<code>!wdone &lt;PR/MR references&gt; [comments]</code>
+Approve reviews by PR/MR reference, URL, unambiguous PR/MR number, or number range
+Use <code>!wdone 123 comments</code> to flag non-blocking feedback on all listed reviews with 💬 in chat and <code>!wme</code>.
 Examples: <code>!wdone repo/123</code>, <code>!wdone 123</code>, <code>!wdone 1 2 3 4</code>, or <code>!wdone 1...4</code>
 
 <code>!wbounce &lt;PR/MR references&gt;</code>
