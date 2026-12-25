@@ -42,6 +42,7 @@ class ReviewActivity:
     completed_by: str
     completed_by_id: Optional[int]
     completed_at: datetime
+    has_comments: bool = False
 
 
 @dataclass
@@ -54,6 +55,7 @@ class FinishedReview:
     outcome: str
     completed_by: str
     completed_at: datetime
+    has_comments: bool = False
 
 
 @dataclass
@@ -145,9 +147,13 @@ class Database:
                     created_by_id INTEGER,
                     completed_by TEXT NOT NULL,
                     completed_by_id INTEGER,
-                    completed_at TEXT NOT NULL
+                    completed_at TEXT NOT NULL,
+                    has_comments BOOLEAN NOT NULL DEFAULT 0
                 )
             """)
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(review_activity)")}
+            if "has_comments" not in columns:
+                conn.execute("ALTER TABLE review_activity ADD COLUMN has_comments BOOLEAN NOT NULL DEFAULT 0")
             conn.execute("""
                 CREATE INDEX IF NOT EXISTS review_activity_chat_time
                 ON review_activity (chat_id, completed_at)
@@ -420,7 +426,8 @@ class Database:
             }
             return [
                 FinishedReview(row["id"], row["chat_id"], row["task_id"], row["url"], row["outcome"],
-                               row["completed_by"], datetime.fromisoformat(row["completed_at"]))
+                               row["completed_by"], datetime.fromisoformat(row["completed_at"]),
+                               has_comments=bool(row["has_comments"]))
                 for row in rows
                 if (row["chat_id"], (row["review_host"], row["review_project"], row["review_number"])) not in queued
             ]
@@ -468,18 +475,23 @@ class Database:
         return self._complete_task(chat_id, "seq_num", seq_num, "done", "Unknown")
 
     def complete_task(self, chat_id: int, task_db_id: int, outcome: str, completed_by: str,
-                      completed_by_id: Optional[int] = None, completed_at: Optional[datetime] = None) -> Optional[Task]:
+                      completed_by_id: Optional[int] = None, completed_at: Optional[datetime] = None, *,
+                      has_comments: bool = False) -> Optional[Task]:
         """Archive exactly this queue entry and remove it and its assignees atomically."""
-        return self._complete_task(chat_id, "id", task_db_id, outcome, completed_by,
-                                   completed_by_id, completed_at)
+        removed = self.complete_tasks(chat_id, [task_db_id], outcome, completed_by, completed_by_id,
+                                      completed_at, has_comments=has_comments)
+        return removed[0] if removed else None
 
     def complete_tasks(self, chat_id: int, task_db_ids: list[int], outcome: str, completed_by: str,
-                       completed_by_id: Optional[int] = None, completed_at: Optional[datetime] = None) -> list[Task]:
+                       completed_by_id: Optional[int] = None, completed_at: Optional[datetime] = None, *,
+                       has_comments: bool = False) -> list[Task]:
         """Archive and remove these queue entries in one transaction: all of them or, on error, none.
 
         Returns the removed tasks; entries already gone from the queue are skipped.
         """
         self._check_outcome(outcome)
+        if has_comments and outcome != "done":
+            raise ValueError("Only approvals can have non-blocking comments")
         if not task_db_ids:
             return []
         with self._get_connection() as conn:
@@ -489,7 +501,7 @@ class Database:
                 row = conn.execute("SELECT * FROM tasks WHERE chat_id = ? AND id = ?", (chat_id, task_db_id)).fetchone()
                 if row is not None:
                     removed.append(self._archive_task(conn, chat_id, row, outcome, completed_by, completed_by_id,
-                                                      completed_at))
+                                                      completed_at, has_comments=has_comments))
             return removed
 
     @staticmethod
@@ -513,7 +525,8 @@ class Database:
             return self._archive_task(conn, chat_id, row, outcome, completed_by, completed_by_id, completed_at)
 
     def _archive_task(self, conn: sqlite3.Connection, chat_id: int, row: sqlite3.Row, outcome: str,
-                      completed_by: str, completed_by_id: Optional[int], completed_at: Optional[datetime]) -> Task:
+                      completed_by: str, completed_by_id: Optional[int], completed_at: Optional[datetime], *,
+                      has_comments: bool = False) -> Task:
         task = self._row_to_task(conn, row)
         parsed = parse_review_url(task.url)
         identity = parsed[1] if parsed else (None, None, None)
@@ -521,10 +534,10 @@ class Database:
         conn.execute("""
             INSERT INTO review_activity (
                 queue_task_id, chat_id, task_id, url, review_host, review_project, review_number,
-                outcome, created_by, created_by_id, completed_by, completed_by_id, completed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                outcome, created_by, created_by_id, completed_by, completed_by_id, completed_at, has_comments
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (task.id, chat_id, task.task_id, task.url, *identity, outcome,
-              task.created_by, task.created_by_id, completed_by, completed_by_id, timestamp))
+              task.created_by, task.created_by_id, completed_by, completed_by_id, timestamp, has_comments))
         self._record_user(conn, chat_id, completed_by_id, completed_by, timestamp)
         conn.execute("DELETE FROM task_assignees WHERE task_id = ?", (task.id,))
         conn.execute("DELETE FROM tasks WHERE id = ?", (task.id,))
@@ -583,7 +596,8 @@ class Database:
             outcome=row["outcome"],
             created_by=row["created_by"], created_by_id=row["created_by_id"],
             completed_by=row["completed_by"], completed_by_id=row["completed_by_id"],
-            completed_at=datetime.fromisoformat(row["completed_at"])
+            completed_at=datetime.fromisoformat(row["completed_at"]),
+            has_comments=bool(row["has_comments"])
         )
 
     def get_known_users(self, chat_id: int) -> list[tuple[int, str]]:

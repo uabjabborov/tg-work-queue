@@ -364,14 +364,16 @@ class BotCheerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(args[1].startswith('⚡ <a href="https://github.com/owner/repo/pull/55">repo/55</a> · 7 min\n'))
 
     async def test_slow_and_batched_approvals_still_get_a_cheer(self):
-        self.add_task(1, queued_minutes_ago=3 * 24 * 60)
-        self.add_task(2, queued_minutes_ago=2 * 24 * 60)
-        self.add_task(3, queued_minutes_ago=5 * 60)
+        for text in ("!wdone 1-3", "!wdone 1-3 comments"):
+            with self.subTest(text=text):
+                self.add_task(1, queued_minutes_ago=3 * 24 * 60)
+                self.add_task(2, queued_minutes_ago=2 * 24 * 60)
+                self.add_task(3, queued_minutes_ago=5 * 60)
 
-        _, telegram_bot = await self.command("!wdone 1-3")
+                _, telegram_bot = await self.command(text)
 
-        self.assertTrue(telegram_bot.send_message.await_args.args[1].startswith("🐢 ×3 · "))
-        self.assertIn(">repo/3</a> · 5 h", telegram_bot.send_message.await_args.args[1])
+                self.assertTrue(telegram_bot.send_message.await_args.args[1].startswith("🐢 ×3 · "))
+                self.assertIn(">repo/3</a> · 5 h", telegram_bot.send_message.await_args.args[1])
 
     async def test_own_prs_earn_no_cheer(self):
         self.add_task(55, author="@alice", author_id=7)

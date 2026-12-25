@@ -610,6 +610,15 @@ class LeaderboardCommandTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase)
         self.assertNotIn("@assigned", current.args[0])
         self.assertEqual(current.kwargs["parse_mode"], "HTML")
 
+    async def test_approval_with_comments_scores_as_done(self):
+        self.add()
+        await self.command("!wdone 120 comments")
+        event, = self.activity()
+        self.assertEqual(event.outcome, "done")
+        self.assertTrue(event.has_comments)
+        self.assertEqual(self.board().contributors, [RankingEntry("@alice", 1)])
+        self.assertEqual(self.board().reviewers, [RankingEntry("@bob", 1)])
+
     async def test_previous_week_and_case_insensitive_routing(self):
         self.finish(when=ACTIVITY_TIME - timedelta(weeks=1))
         previous = await self.command("!WLEADERBOARD LAST")

@@ -49,7 +49,10 @@ def split_messages(blocks: list[str], separator: str = "\n") -> list[str]:
 
 
 def finished_listing(review: "FinishedReview") -> str:
-    verb = "approved" if review.outcome == "done" else "bounced"
+    if review.outcome == "done":
+        verb = "💬 approved with comments" if review.has_comments else "approved"
+    else:
+        verb = "bounced"
     finished_on = review.completed_at.astimezone(TASHKENT).strftime("%b %d")
     return (f"{review_link(review.task_id, review.url)} — {verb} by "
             f"{html_escape(review.completed_by)} on {finished_on}")

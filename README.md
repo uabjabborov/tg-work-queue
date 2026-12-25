@@ -13,7 +13,7 @@ A Telegram bot that manages task queues for GitLab/GitHub merge requests in chan
 | `!wme` | Privately show reviews assigned to you, and your PRs/MRs that were approved (ready to merge) or bounced |
 | `!wmerged <PR/MR references>` | Mark your approved PRs/MRs as merged, so they leave `!wme` |
 | `!wclear <PR/MR references>` / `!wclear all` | Clear your approved or bounced PRs/MRs from `!wme` (privately lists what was cleared) |
-| `!wdone <PR/MR references>` | Remove completed reviews |
+| `!wdone <PR/MR references> [comments]` | Approve reviews and remove them from the queue. Add `comments` to flag non-blocking feedback. |
 | `!wbounce <PR/MR references>` | Remove reviews with a "Changes required" comment in the chat |
 | `!wassign <PR/MR references> @username [...]` | Assign or reassign reviews (replaces all existing assignees) |
 | `!whelp` | Show help instructions |
@@ -65,10 +65,13 @@ Use `repo/N`, the full PR/MR URL, or a bare PR/MR number such as `120` with `!wd
 ```
 !wdone 1 2 3 4
 !wdone 1...4
+!wdone 123 124 125 comments
 !wbounce repo/55, repo/67
 !wassign 55 67 88-90 @alice
 !wmerged 55-60
 ```
+
+If you left non-blocking feedback on a PR/MR, put `comments` at the end of `!wdone`. It applies to every review approved by that command. The bot shows 💬 in the chat and in the submitter's `!wme`. The review is still ready to merge. Use `!wbounce` when changes are required.
 
 A range matches every review numbered within it. Because `!wdone`, `!wbounce`, and `!wassign` change the shared queue, a range there is refused if it includes the same number in several repos (use qualified references such as `api/7 web/7` instead), and if the ranges in one command end up covering more than 20 reviews in total, the whole command is rejected. References that match nothing or match several reviews are reported, and the rest are still processed in one transaction. If the database fails, nothing is changed.
 
@@ -204,8 +207,9 @@ http://gitlab.example.com/group/backend/-/merge_requests/47
 # Assigned to you (1)
 # monorepo/120 → @alice, @bob (by @dave)
 #
-# Approved, ready to merge (1)
+# Approved, ready to merge (2)
 # backend/48 — approved by @bob on Oct 28
+# backend/49 — 💬 approved with comments by @bob on Oct 28
 # After merging, send !wmerged <PR/MR reference> in its chat.
 #
 # Your PRs/MRs that need changes (1)
@@ -246,6 +250,13 @@ http://gitlab.example.com/group/backend/-/merge_requests/47
 
 # Or by qualified PR/MR reference:
 !wdone backend/45
+
+# Approve with non-blocking comments
+!wdone 123 comments
+
+# Response:
+# Removed repo/123 (added by @alice)
+# 💬 Approved with comments. Please check the review.
 
 # Remove a review that needs changes (by PR/MR reference or URL)
 !wbounce monorepo/120
