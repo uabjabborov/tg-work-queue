@@ -4,6 +4,8 @@ import re
 from urllib.parse import urlsplit
 
 
+ReviewIdentity = tuple[str, str, str]  # Host (including port), full project path, normalized number
+
 GITLAB_MR_PATH_PATTERN = re.compile(r"(?P<project>/(?:[^/]+/)*[^/]+)/-/merge_requests/(?P<number>[0-9]+)")
 GITHUB_PR_PATH_PATTERN = re.compile(r"(?P<project>/[^/]+/[^/]+)/pull/(?P<number>[0-9]+)")
 
@@ -12,7 +14,7 @@ def normalize_review_number(number: str) -> str:
     return number.lstrip("0") or "0"
 
 
-def parse_review_url(url: str) -> tuple[str, tuple[str, str, str]] | None:
+def parse_review_url(url: str) -> tuple[str, ReviewIdentity] | None:
     """Return the display reference and URL identity for a PR/MR link."""
     try:
         parsed = urlsplit(url)

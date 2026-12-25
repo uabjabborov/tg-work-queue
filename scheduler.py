@@ -4,7 +4,8 @@ from typing import TYPE_CHECKING
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from telegram.constants import ParseMode
-from presentation import split_messages, task_listing
+from presentation import split_messages
+from review_sync import group_api, queue_entries, sync_reviews
 from leaderboard import TASHKENT, build_leaderboard, format_leaderboard, most_recent_recap
 
 if TYPE_CHECKING:
@@ -40,8 +41,7 @@ async def send_reminder(chat_id: int, application: "Application", db: "Database"
             return
         
         lines = ["<b>📋 Reminder: Pending Reviews</b>\n"]
-        reintroduced = db.get_reintroduced_urls(chat_id, [task.url for task in tasks])
-        lines.extend(task_listing(task, reintroduced=task.url in reintroduced) for task in tasks)
+        lines.extend(await queue_entries(application.bot_data, db, chat_id, tasks))
 
         for message in split_messages(lines):
             await application.bot.send_message(
@@ -174,6 +174,13 @@ async def setup_scheduler(application: "Application", db: "Database") -> AsyncIO
     
     # Load existing reminders from database
     load_existing_reminders(application, db)
+    if group_api(application.bot_data, application.bot_data["allowed_group_id"]):
+        # Start on resume so a slow provider doesn't delay Telegram polling or weekly recaps.
+        scheduler.add_job(
+            sync_reviews, trigger="interval", minutes=5, next_run_time=datetime.now(TASHKENT),
+            args=[application, db], id="review_sync", replace_existing=True,
+            coalesce=True, max_instances=1, misfire_grace_time=None
+        )
     scheduler.add_job(
         send_weekly_leaderboards,
         trigger=CronTrigger(day_of_week="mon", hour=9, minute=0, second=0, timezone=TASHKENT),

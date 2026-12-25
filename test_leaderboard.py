@@ -720,7 +720,7 @@ class LeaderboardCommandTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase)
             built_apps.append(app)
             return app
 
-        with patch.dict("os.environ", {"TELEGRAM_BOT_TOKEN": "123456:test-token"}), \
+        with patch.dict("os.environ", {"TELEGRAM_BOT_TOKEN": "123456:test-token"}, clear=True), \
                 patch.object(ApplicationBuilder, "build", autospec=True, side_effect=capture_application), \
                 patch.object(bot.Application, "run_polling") as poll:
             bot.main()

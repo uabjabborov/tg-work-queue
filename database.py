@@ -1,10 +1,10 @@
 import os
 import sqlite3
 from typing import Optional
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 
-from review_urls import parse_review_url
+from review_urls import ReviewIdentity, parse_review_url
 
 # Use /app/data in Docker, current directory otherwise
 DATA_DIR = os.environ.get("DATA_DIR", ".")
@@ -35,7 +35,7 @@ class Task:
 @dataclass
 class ReviewActivity:
     chat_id: int
-    review_identity: Optional[tuple[str, str, str]]
+    review_identity: Optional[ReviewIdentity]
     outcome: str
     created_by: str
     created_by_id: Optional[int]
@@ -56,6 +56,15 @@ class FinishedReview:
     completed_by: str
     completed_at: datetime
     has_comments: bool = False
+
+
+@dataclass
+class SyncTarget:
+    """The queue entries and latest personal entry for one PR/MR at lookup time."""
+    task_id: str
+    url: str
+    queue_ids: list[int] = field(default_factory=list)
+    activity_id: int | None = None
 
 
 @dataclass
@@ -189,6 +198,16 @@ class Database:
                     cleared_by TEXT NOT NULL,
                     cleared_by_id INTEGER,
                     cleared_at TEXT NOT NULL
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS review_titles (
+                    chat_id INTEGER NOT NULL,
+                    review_host TEXT NOT NULL,
+                    review_project TEXT NOT NULL,
+                    review_number TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    PRIMARY KEY (chat_id, review_host, review_project, review_number)
                 )
             """)
             conn.execute("""
@@ -383,6 +402,33 @@ class Database:
             )
             return [self._row_to_task(conn, row) for row in cursor.fetchall()]
 
+    @staticmethod
+    def _finished_rows(conn: sqlite3.Connection, since: datetime, chat_id: int | None,
+                       submitter: tuple[int | None, str | None] | None = None) -> list[sqlite3.Row]:
+        """Latest uncleared outcomes, including those temporarily hidden by a re-add."""
+        user_id, name = submitter or (None, None)
+        return conn.execute("""
+            SELECT * FROM review_activity AS activity
+            WHERE review_host IS NOT NULL AND completed_at >= ?
+              AND (? IS NULL OR chat_id = ?)
+              AND (? OR created_by_id = ? OR (created_by_id IS NULL AND LOWER(created_by) = LOWER(?)))
+              AND id NOT IN (SELECT activity_id FROM cleared_reviews)
+              AND (outcome = 'bounce' OR (
+                  (completed_by_id IS NULL OR created_by_id IS NULL OR completed_by_id != created_by_id)
+                  AND id NOT IN (SELECT activity_id FROM merged_reviews)
+              ))
+              AND NOT EXISTS (
+                  SELECT 1 FROM review_activity AS later
+                  WHERE later.chat_id = activity.chat_id
+                    AND later.review_host = activity.review_host
+                    AND later.review_project = activity.review_project
+                    AND later.review_number = activity.review_number
+                    AND (later.completed_at > activity.completed_at
+                         OR (later.completed_at = activity.completed_at AND later.id > activity.id))
+              )
+            ORDER BY chat_id, completed_at, id
+        """, (utc_timestamp(since), chat_id, chat_id, submitter is None, user_id, name)).fetchall()
+
     def get_finished_reviews(self, user_id: Optional[int], name: Optional[str], since: datetime,
                              chat_id: Optional[int] = None) -> list[FinishedReview]:
         """Reviews this user submitted that are waiting on them: approved and not yet marked merged,
@@ -392,27 +438,7 @@ class Database:
         Submitters are matched by user ID; entries saved before IDs were recorded match by name.
         """
         with self._get_connection() as conn:
-            rows = conn.execute("""
-                SELECT * FROM review_activity AS activity
-                WHERE review_host IS NOT NULL AND completed_at >= ?
-                  AND (? IS NULL OR chat_id = ?)
-                  AND (created_by_id = ? OR (created_by_id IS NULL AND LOWER(created_by) = LOWER(?)))
-                  AND id NOT IN (SELECT activity_id FROM cleared_reviews)
-                  AND (outcome = 'bounce' OR (
-                      (completed_by_id IS NULL OR created_by_id IS NULL OR completed_by_id != created_by_id)
-                      AND id NOT IN (SELECT activity_id FROM merged_reviews)
-                  ))
-                  AND NOT EXISTS (
-                      SELECT 1 FROM review_activity AS later
-                      WHERE later.chat_id = activity.chat_id
-                        AND later.review_host = activity.review_host
-                        AND later.review_project = activity.review_project
-                        AND later.review_number = activity.review_number
-                        AND (later.completed_at > activity.completed_at
-                             OR (later.completed_at = activity.completed_at AND later.id > activity.id))
-                  )
-                ORDER BY chat_id, completed_at, id
-            """, (utc_timestamp(since), chat_id, chat_id, user_id, name)).fetchall()
+            rows = self._finished_rows(conn, since, chat_id, (user_id, name))
             if not rows:
                 return []
             # Queue entries only store URLs, so compare identities in Python, for the affected chats only.
@@ -431,6 +457,86 @@ class Database:
                 for row in rows
                 if (row["chat_id"], (row["review_host"], row["review_project"], row["review_number"])) not in queued
             ]
+
+    def review_titles(self, chat_id: int, identities: set[ReviewIdentity]) -> dict[ReviewIdentity, str]:
+        if not identities:
+            return {}
+        with self._get_connection() as conn:
+            values = ", ".join(["(?, ?, ?)"] * len(identities))
+            rows = conn.execute(f"""
+                SELECT review_host, review_project, review_number, title FROM review_titles
+                WHERE chat_id = ? AND (review_host, review_project, review_number) IN (VALUES {values})
+            """, (chat_id, *(part for key in identities for part in key)))
+            return {(row[0], row[1], row[2]): row["title"] for row in rows}
+
+    def add_review_titles(self, chat_id: int, titles: dict[ReviewIdentity, str]) -> None:
+        """Fill cache misses on !wadd without overwriting a concurrent refresh."""
+        if not titles:
+            return
+        with self._get_connection() as conn:
+            conn.executemany("""
+                INSERT OR IGNORE INTO review_titles (chat_id, review_host, review_project, review_number, title)
+                VALUES (?, ?, ?, ?, ?)
+            """, [(chat_id, *key, title) for key, title in titles.items()])
+
+    def sync_targets(self, chat_id: int, since: datetime) -> dict[ReviewIdentity, SyncTarget]:
+        with self._get_connection() as conn:
+            conn.execute("BEGIN")
+            return self._sync_targets(conn, chat_id, since)
+
+    def _sync_targets(self, conn: sqlite3.Connection, chat_id: int, since: datetime) -> dict[ReviewIdentity, SyncTarget]:
+        targets = {}
+        for row in conn.execute("SELECT id, task_id, url FROM tasks WHERE chat_id = ? ORDER BY seq_num", (chat_id,)):
+            if parsed := parse_review_url(row["url"]):
+                target = targets.setdefault(parsed[1], SyncTarget(row["task_id"], row["url"]))
+                target.queue_ids.append(row["id"])
+        for row in self._finished_rows(conn, since, chat_id):
+            key = row["review_host"], row["review_project"], row["review_number"]
+            target = targets.setdefault(key, SyncTarget(row["task_id"], row["url"]))
+            target.activity_id = row["id"]
+        return targets
+
+    def apply_review_sync(self, chat_id: int, since: datetime, targets: dict[ReviewIdentity, SyncTarget],
+                          titles: dict[ReviewIdentity, str], terminal: set[ReviewIdentity]
+                          ) -> tuple[dict[ReviewIdentity, str | None], int]:
+        """Refresh titles and remove unchanged entries without recording new reviewer activity."""
+        with self._get_connection() as conn:
+            # A command or another sync may have completed, cleared or re-added a review during HTTP.
+            conn.execute("BEGIN IMMEDIATE")
+            current = self._sync_targets(conn, chat_id, since)
+            cached = {
+                (row["review_host"], row["review_project"], row["review_number"]): row["title"]
+                for row in conn.execute("SELECT * FROM review_titles WHERE chat_id = ?", (chat_id,))
+            }
+            removed = {}
+            for key, target in targets.items():
+                if current.get(key) != target:
+                    continue
+                if key not in terminal:
+                    if key in titles and titles[key] != cached.get(key):
+                        conn.execute("""
+                            INSERT OR REPLACE INTO review_titles
+                                (chat_id, review_host, review_project, review_number, title)
+                            VALUES (?, ?, ?, ?, ?)
+                        """, (chat_id, *key, titles[key]))
+                    continue
+                conn.executemany("DELETE FROM tasks WHERE chat_id = ? AND id = ?",
+                                 [(chat_id, task_id) for task_id in target.queue_ids])
+                # Also clear a previous bounce hidden by a re-add, or it would reappear in !wme.
+                if target.activity_id is not None:
+                    conn.execute("""
+                        INSERT INTO cleared_reviews (activity_id, cleared_by, cleared_at)
+                        VALUES (?, 'Automatic cleanup', ?)
+                    """, (target.activity_id, utc_timestamp()))
+                removed[key] = titles.get(key, cached.get(key))
+            # Discard private titles once a review is removed, manually cleared or ages out.
+            stale = (cached.keys() - current.keys()) | removed.keys()
+            conn.executemany("""
+                DELETE FROM review_titles
+                WHERE chat_id = ? AND review_host = ? AND review_project = ? AND review_number = ?
+            """, [(chat_id, *key) for key in stale])
+            remaining = conn.execute("SELECT COUNT(*) FROM tasks WHERE chat_id = ?", (chat_id,)).fetchone()[0]
+            return removed, remaining
 
     def mark_merged(self, activity_ids: list[int], merged_by: str, merged_by_id: Optional[int] = None,
                     now: Optional[datetime] = None) -> None:
@@ -553,7 +659,7 @@ class Database:
             """, (chat_id, utc_timestamp(start), utc_timestamp(end))).fetchall()
             return [self._row_to_activity(row) for row in rows]
 
-    def get_bounces(self, chat_id: int, identities: list[tuple[str, str, str]]) -> list[ReviewActivity]:
+    def get_bounces(self, chat_id: int, identities: list[ReviewIdentity]) -> list[ReviewActivity]:
         """Every bounce in this chat of the PRs/MRs with these URL identities, in one query."""
         identities = sorted(set(identities))
         if not identities:

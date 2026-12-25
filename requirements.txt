@@ -2,3 +2,4 @@ python-telegram-bot==21.3
 python-dotenv==1.0.1
 APScheduler==3.10.4
 anthropic==2.8.0
+httpx==0.29.0

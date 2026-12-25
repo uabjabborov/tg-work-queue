@@ -571,7 +571,7 @@ class QueueReferenceTests(unittest.IsolatedAsyncioTestCase):
 class GroupConfigurationTests(unittest.TestCase):
     def test_startup_accepts_one_negative_id_or_no_setting(self):
         for value, expected in [(None, None), ("-1001234567890", -1001234567890)]:
-            with self.subTest(value=value), patch.dict(os.environ, TELEGRAM_BOT_TOKEN="123456:test-token"), \
+            with self.subTest(value=value), patch.dict(os.environ, clear=True, TELEGRAM_BOT_TOKEN="123456:test-token"), \
                     patch.object(bot.Application, "run_polling", autospec=True) as poll:
                 if value is None:
                     os.environ.pop("TELEGRAM_ALLOWED_GROUP_ID", None)
@@ -579,6 +579,17 @@ class GroupConfigurationTests(unittest.TestCase):
                     os.environ["TELEGRAM_ALLOWED_GROUP_ID"] = value
                 bot.main()
                 self.assertEqual(poll.call_args.args[0].bot_data["allowed_group_id"], expected)
+                self.assertIsNone(poll.call_args.args[0].bot_data["review_api"])
+
+    def test_review_tokens_require_one_group_before_polling(self):
+        with patch.dict(os.environ, clear=True, TELEGRAM_BOT_TOKEN="123456:test-token", GITHUB_TOKEN="secret"), \
+                patch.object(bot.Application, "run_polling", autospec=True) as poll:
+            with self.assertRaisesRegex(ValueError, "TELEGRAM_ALLOWED_GROUP_ID"):
+                bot.main()
+            poll.assert_not_called()
+            os.environ["TELEGRAM_ALLOWED_GROUP_ID"] = "-1001"
+            bot.main()
+            self.assertIsNotNone(poll.call_args.args[0].bot_data["review_api"])
 
     def test_invalid_group_id_stops_startup_before_polling(self):
         for value in ("", " ", "0", "-0", "123", "@group", "-1,-2", "-1.5", "-1_000"):
