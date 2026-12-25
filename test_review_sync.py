@@ -88,6 +88,49 @@ class ReviewAPITests(unittest.IsolatedAsyncioTestCase):
                 ReviewAPI(gitlab_token="secret", gitlab_base_url=base)
             self.assertNotIn("secret", str(error.exception))
 
+    def test_gitlab_http_requires_opt_in_and_a_literal_private_address(self):
+        with patch.dict(os.environ, clear=True, GITLAB_TOKEN="test", GITLAB_BASE_URL="http://10.0.0.5"):
+            for flag in ("", "false", "typo"):
+                os.environ["GITLAB_ALLOW_PRIVATE_HTTP"] = flag
+                with self.assertRaisesRegex(ValueError, "GITLAB_BASE_URL"):
+                    ReviewAPI.from_environment(GROUP)
+            os.environ["GITLAB_ALLOW_PRIVATE_HTTP"] = "true"
+            for host in ("git.example", "10.0.0.1.example", "127.0.0.1", "169.254.169.254", "0.0.0.0",
+                         "172.32.0.1", "192.169.0.1", "8.8.8.8", "10.0.0.5@10.0.0.6", "10.0.0.5?query",
+                         "10.0.0.5#fragment", "10.0.0.5/../test", "10.0.0.5:65536", "010.0.0.1"):
+                with self.subTest(host=host), self.assertRaisesRegex(ValueError, "GITLAB_BASE_URL"):
+                    os.environ["GITLAB_BASE_URL"] = "http://" + host
+                    ReviewAPI.from_environment(GROUP)
+            for host in ("10.0.0.5", "172.16.0.1", "172.31.255.1", "192.168.1.1"):
+                os.environ["GITLAB_BASE_URL"] = "http://" + host
+                api = ReviewAPI.from_environment(GROUP)
+                self.assertEqual(api.endpoint((host, "/team/app", "1")),
+                                 f"http://{host}/api/v4/projects/team%2Fapp/merge_requests/1")
+
+    async def test_private_http_does_not_follow_redirects_or_change_other_api_destinations(self):
+        requests = []
+
+        def respond(request):
+            requests.append(request)
+            return httpx.Response(302, headers={"Location": "http://10.0.0.9/"})
+
+        api = ReviewAPI("gh", "gl", "http://10.0.0.5:8080/lab", httpx.MockTransport(respond),
+                        allow_private_http=True)
+        mr = "http://10.0.0.5:8080/lab/team/sub/app/-/merge_requests/1?x=2"
+        links = [mr, mr.replace("8080", "9090"), mr.replace("0.5", "0.6"), mr.replace("/lab/", "/other/"),
+                 GITHUB + "2"]
+        with self.assertLogs("review_api", level="WARNING"):
+            self.assertEqual(await api.fetch_many([identity(url) for url in links], timeout=1), {})
+        self.assertEqual(len(requests), 2)
+        lab, hub = sorted(requests, key=lambda request: request.url.host)
+        self.assertEqual(str(lab.url), "http://10.0.0.5:8080/lab/api/v4/projects/team%2Fsub%2Fapp/merge_requests/1")
+        self.assertEqual(lab.headers["PRIVATE-TOKEN"], "gl")
+        self.assertNotIn("Authorization", lab.headers)
+        self.assertEqual(hub.url.scheme, "https")
+        self.assertNotIn("PRIVATE-TOKEN", hub.headers)
+        secure = ReviewAPI(gitlab_token="gl", gitlab_base_url="https://10.0.0.5:8080/lab", allow_private_http=True)
+        self.assertTrue(secure.endpoint(identity(mr)).startswith("https://10.0.0.5:8080/"))
+
     async def test_only_configured_https_endpoints_receive_their_own_token(self):
         requests = []
 

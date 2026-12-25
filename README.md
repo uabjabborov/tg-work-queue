@@ -126,7 +126,9 @@ Configure either provider or both. Omit the lines for unused providers.
 
 For multiple GitHub organizations, use [one fine-grained token per owner](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#fine-grained-personal-access-tokens). Use uppercase letters and replace hyphens with underscores in the variable name. For example, `GITHUB_TOKEN_FOR_EXAMPLE_ORG` applies only to `example-org`. Matching ignores case. Omit `GITHUB_TOKEN` to skip all other owners. If set, it serves as the default for owners without a dedicated token.
 
-Startup stops if a token is set without a group ID or a GitLab token lacks a valid HTTPS base URL. The bot builds API requests from the configured hosts and review paths, even for links originally posted with `http://`. It never forwards link queries or fragments, follows redirects, or sends tokens to other hosts. Links outside the configured providers still work manually.
+GitLab requires HTTPS by default. If the server only offers HTTP on a trusted private network, set `GITLAB_ALLOW_PRIVATE_HTTP=true` and a literal private IPv4 address such as `GITLAB_BASE_URL=http://10.0.0.5`. HTTP leaves tokens and responses unencrypted on the network path. Use this only when the route from the bot to GitLab is protected. The exception accepts only addresses in `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`. GitHub always uses HTTPS.
+
+Startup stops if a token is set without a group ID or a GitLab token lacks a valid base URL. The bot uses the configured API scheme, host, port and installation prefix. A pasted link cannot change the destination or downgrade HTTPS. The bot ignores link queries and fragments for API requests and never follows redirects. Links outside the configured providers still work manually.
 
 `!wadd` looks up missing titles. `!w`, reminders and `!wme` use the cache. Titles appear on the same line, up to 50 characters including the ellipsis. Without a title, the entry ends as usual.
 
