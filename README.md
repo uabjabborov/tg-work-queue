@@ -92,7 +92,7 @@ A range matches every review numbered within it. Because `!wdone`, `!wbounce`, a
 
 ### 2. Configure Environment
 
-Create a `.env` file with your bot token:
+Copy [`.env.example`](.env.example) to `.env` on the bot host for a new installation. For an existing deployment, keep the current `.env` and add the settings you need. Set your bot token.
 
 ```
 TELEGRAM_BOT_TOKEN=123456789:ABCdefGHIjklMNOpqrsTUVwxyz

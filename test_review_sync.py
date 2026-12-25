@@ -186,6 +186,14 @@ class ReviewSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(readded.replace("@bob —", "@bob (by @dave) —"), await self.command("!w"))
         self.assertEqual(len(self.requests), 3)
 
+    async def test_approval_with_comments_keeps_the_marker_before_the_title(self):
+        self.responses["12"] = {"state": "open", "title": "Improve search"}
+        await self.command(f"!wadd {GITHUB}12 @bob")
+        await self.command("!wdone 12 comments", username="bob", user_id=2)
+        await self.command("!wme")
+        self.assertRegex(self.send.await_args.args[1],
+                         r"backend/12</a> — 💬 approved with comments by @bob on \w+ \d+ — Improve search")
+
     async def test_api_errors_never_remove_entries_or_break_commands(self):
         self.responses = {
             "1": httpx.ReadTimeout("confidential details"), "2": httpx.Response(404),

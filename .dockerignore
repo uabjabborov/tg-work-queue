@@ -1,0 +1,7 @@
+.env*
+.git
+.context
+.venv
+__pycache__
+data
+workqueue.db*
