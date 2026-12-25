@@ -17,7 +17,9 @@ from database import Database, FinishedReview, Task
 from gamification import CheerWriter, approval_cheer, bounce_cheer, queue_wait
 from leaderboard import Identities, build_leaderboard, format_leaderboard, reporting_week
 from presentation import (FINISHED_VISIBLE_DAYS, finished_listing, grouped_by_chat, my_reviews, review_link,
-                          review_request, split_messages, task_listing)
+                          review_request, split_messages)
+from review_api import ReviewAPI
+from review_sync import queue_entries, review_titles
 from review_urls import normalize_review_number, parse_review_url
 from scheduler import add_reminder_job, remove_reminder_job, setup_scheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -31,6 +33,8 @@ logging.basicConfig(
     level=logging.INFO
 )
 logger = logging.getLogger(__name__)
+# HTTP request URLs can contain the Telegram bot token or private repository paths.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # Initialize database
 db = Database()
@@ -365,12 +369,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if error:
             await update.message.reply_text(error, parse_mode=ParseMode.HTML)
             return
-        await handle_wadd(update, chat_id, reviews, created_by, created_by_id)
+        await handle_wadd(update, context, chat_id, reviews, created_by, created_by_id)
         return
     
     # Check for !w command
     if W_PATTERN.match(text):
-        await handle_w(update, chat_id)
+        await handle_w(update, context, chat_id)
         return
 
     if WME_PATTERN.match(text):
@@ -470,17 +474,21 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
 
-async def handle_wadd(update: Update, chat_id: int, reviews: list[tuple[str, str, list[str]]], created_by: str,
-                      created_by_id: int | None = None) -> None:
+async def handle_wadd(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int,
+                      reviews: list[tuple[str, str, list[str]]], created_by: str, created_by_id: int | None = None) -> None:
     """Handle !wadd command - add tasks from one or more MR/PR links."""
-    added, existing = [], []
+    new, existing = [], []
     reintroduced = db.get_reintroduced_urls(chat_id, [url for _, url, _ in reviews])
     for task_id, url, assignees in reviews:
         if db.add_task(chat_id, task_id, url, assignees, created_by, created_by_id) is None:
             existing.append(task_id)
             continue
-        added.append(review_request(task_id, url, assignees, reintroduced=url in reintroduced))
-        logger.info(f"Added task {task_id} in chat {chat_id}: {url} -> {', '.join(assignees) or 'unassigned'}")
+        new.append((task_id, url, assignees))
+        logger.info("Added task %s in chat %s", task_id, chat_id)
+
+    titles = await review_titles(context.bot_data, db, chat_id, [url for _, url, _ in new], fetch_missing=True) or {}
+    added = [review_request(task_id, url, assignees, reintroduced=url in reintroduced, title=titles.get(url))
+             for task_id, url, assignees in new]
 
     if len(reviews) == 1:
         response = added or [f"PR/MR reference {html_escape(existing[0])} already exists in the queue."]
@@ -493,7 +501,7 @@ async def handle_wadd(update: Update, chat_id: int, reviews: list[tuple[str, str
         await update.message.reply_text(message, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
 
 
-async def handle_w(update: Update, chat_id: int) -> None:
+async def handle_w(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
     """Handle !w command - list all tasks."""
     tasks = db.get_tasks(chat_id)
     
@@ -503,8 +511,7 @@ async def handle_w(update: Update, chat_id: int) -> None:
             parse_mode=ParseMode.HTML)
         return
     
-    reintroduced = db.get_reintroduced_urls(chat_id, [task.url for task in tasks])
-    await reply_blocks(update, [task_listing(task, reintroduced=task.url in reintroduced) for task in tasks])
+    await reply_blocks(update, await queue_entries(context.bot_data, db, chat_id, tasks))
 
 
 async def visible_reviews(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: int,
@@ -541,8 +548,9 @@ async def handle_wme(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id
         return
 
     assigned, finished, chat_titles, unchecked = await visible_reviews(update, context, chat_id, user_id)
+    titles = await review_titles(context.bot_data, db, chat_id, [item.url for item in [*assigned, *finished]])
     await reply_privately(update, context, my_reviews(assigned, finished, has_username=bool(update.effective_user.username),
-                                                      chat_titles=chat_titles, unchecked_chats=unchecked))
+                                                      chat_titles=chat_titles, unchecked_chats=unchecked, titles=titles))
 
 
 async def handle_wmerged(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int, args: str) -> None:
@@ -933,6 +941,7 @@ Examples:
 
 <code>!w</code>
 List all tasks in the queue
+When connected, GitHub and GitLab show short titles. Merged and closed reviews leave the queue and <code>!wme</code> every five minutes without awarding points.
 
 <code>!wme</code>
 Privately show reviews assigned to you, and your PRs/MRs that were approved (ready to merge) or bounced (only you see the reply; the bot must be a group admin)
@@ -1226,10 +1235,13 @@ def main() -> None:
     group_id = os.getenv("TELEGRAM_ALLOWED_GROUP_ID")
     if group_id is not None and not re.fullmatch(r"-[1-9][0-9]*", group_id):
         raise ValueError("TELEGRAM_ALLOWED_GROUP_ID must be a negative integer")
+    allowed_group_id = int(group_id) if group_id is not None else None
+    review_api = ReviewAPI.from_environment(allowed_group_id)
 
     # Create application
     application = Application.builder().token(token).post_init(post_init).post_stop(post_stop).build()
-    application.bot_data["allowed_group_id"] = int(group_id) if group_id is not None else None
+    application.bot_data["allowed_group_id"] = allowed_group_id
+    application.bot_data["review_api"] = review_api
     
     # Add message handler for all text messages
     application.add_handler(
