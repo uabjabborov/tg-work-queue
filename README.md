@@ -124,6 +124,8 @@ Configure either provider or both. Omit the lines for unused providers.
 - **GitHub.com** uses a [fine-grained token with read-only Pull requests access](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request) on selected repositories. Requests go to `https://api.github.com`.
 - **Self-managed GitLab** uses a project or group token with the [`read_api` scope](https://docs.gitlab.com/security/tokens/access_token_scopes/). Set the HTTPS instance URL, including any nonstandard port or installation prefix, without `/api/v4`.
 
+For multiple GitHub organizations, use [one fine-grained token per owner](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#fine-grained-personal-access-tokens). Use uppercase letters and replace hyphens with underscores in the variable name. For example, `GITHUB_TOKEN_FOR_EXAMPLE_ORG` applies only to `example-org`. Matching ignores case. Omit `GITHUB_TOKEN` to skip all other owners. If set, it serves as the default for owners without a dedicated token.
+
 Startup stops if a token is set without a group ID or a GitLab token lacks a valid HTTPS base URL. The bot builds API requests from the configured hosts and review paths, even for links originally posted with `http://`. It never forwards link queries or fragments, follows redirects, or sends tokens to other hosts. Links outside the configured providers still work manually.
 
 `!wadd` looks up missing titles. `!w`, reminders and `!wme` use the cache. Titles appear on the same line, up to 50 characters including the ellipsis. Without a title, the entry ends as usual.
