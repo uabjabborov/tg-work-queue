@@ -32,6 +32,33 @@ def identity(url):
 
 
 class ReviewAPITests(unittest.IsolatedAsyncioTestCase):
+    async def test_owner_tokens_only_access_their_own_github_projects(self):
+        requests = {}
+
+        def respond(request):
+            requests[request.url.path] = request.headers["Authorization"]
+            return httpx.Response(200, json={"state": "open"})
+
+        with patch.dict(os.environ, clear=True, GITHUB_TOKEN_FOR_EXAMPLE_ORG="first",
+                        GITHUB_TOKEN_FOR_OTHER_TEAM="second"):
+            with self.assertRaisesRegex(ValueError, "TELEGRAM_ALLOWED_GROUP_ID"):
+                ReviewAPI.from_environment(None)
+            api = ReviewAPI.from_environment(GROUP)
+            api.transport = httpx.MockTransport(respond)
+            keys = [identity(f"https://github.com/{owner}/app/pull/1")
+                    for owner in ("Example-Org", "other-team", "example-org-2", "example_org")]
+            await api.fetch_many(keys, timeout=1)
+            self.assertEqual(requests, {
+                "/repos/Example-Org/app/pulls/1": "Bearer first",
+                "/repos/other-team/app/pulls/1": "Bearer second",
+            })
+            os.environ["GITHUB_TOKEN"] = "default"
+            api = ReviewAPI.from_environment(GROUP)
+            api.transport = httpx.MockTransport(respond)
+            await api.fetch_many(keys[:3], timeout=1)
+            self.assertEqual(requests["/repos/Example-Org/app/pulls/1"], "Bearer first")
+            self.assertEqual(requests["/repos/example-org-2/app/pulls/1"], "Bearer default")
+
     def test_configuration_is_optional_independent_and_restricted(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertIsNone(ReviewAPI.from_environment(None))
