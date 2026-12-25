@@ -5,6 +5,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass
+from ipaddress import IPv4Address, IPv4Network
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -15,6 +16,7 @@ logger = logging.getLogger(__name__)
 CONCURRENCY = 5
 REQUEST_TIMEOUT = 4.0
 OWNER_TOKEN_PREFIX = "GITHUB_TOKEN_FOR_"
+PRIVATE_NETWORKS = tuple(IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 
 
 @dataclass(frozen=True)
@@ -29,29 +31,36 @@ def safe_path(path: str) -> bool:
                for part in path.split("/"))
 
 
-def gitlab_location(base_url: str) -> tuple[str, str]:
-    """Validate the configured HTTPS origin and optional GitLab installation prefix."""
+def gitlab_location(base_url: str, allow_private_http: bool) -> tuple[str, str, str]:
+    """Allow HTTP only for an explicitly configured RFC 1918 address, without DNS."""
     try:
         url = urlsplit(base_url)
         prefix = url.path.rstrip("/")
-        if (url.scheme == "https" and url.hostname and url.port != 0
+        if (url.hostname and url.port != 0
                 and re.fullmatch(r"[a-zA-Z0-9.-]+(?::[0-9]+)?", url.netloc)
-                and not url.query and not url.fragment and not any(c.isspace() for c in base_url)
+                and not re.search(r"[?#\s\x00-\x1f]", base_url)
                 and (not prefix or safe_path(prefix[1:]))):
-            return url.netloc.lower(), prefix
+            if url.scheme == "https":
+                return url.scheme, url.netloc.lower(), prefix
+            if allow_private_http and url.scheme == "http":
+                address = IPv4Address(url.hostname)
+                if any(address in network for network in PRIVATE_NETWORKS):
+                    return url.scheme, url.netloc, prefix
     except ValueError:
         pass
-    raise ValueError("GITLAB_BASE_URL must be an HTTPS GitLab URL without credentials, query or fragment")
+    raise ValueError("Invalid GITLAB_BASE_URL. Use HTTPS or explicitly enable HTTP for a private IPv4 address")
 
 
 class ReviewAPI:
     def __init__(self, github_token: str = "", gitlab_token: str = "", gitlab_base_url: str = "",
                  transport: httpx.AsyncBaseTransport | None = None, *,
-                 github_owner_tokens: dict[str, str] | None = None):
+                 github_owner_tokens: dict[str, str] | None = None, allow_private_http: bool = False):
         self.github_token = github_token
         self.github_owner_tokens = github_owner_tokens or {}
         self.gitlab_token = gitlab_token
-        self.gitlab_host, self.prefix = gitlab_location(gitlab_base_url) if gitlab_token else ("", "")
+        self.gitlab_scheme, self.gitlab_host, self.prefix = (
+            gitlab_location(gitlab_base_url, allow_private_http) if gitlab_token else ("", "", "")
+        )
         self.transport = transport
 
     @classmethod
@@ -69,7 +78,8 @@ class ReviewAPI:
             return None
         if group_id is None or group_id >= 0:
             raise ValueError("Review API tokens require TELEGRAM_ALLOWED_GROUP_ID")
-        return cls(github, gitlab, os.getenv("GITLAB_BASE_URL", "").strip(), github_owner_tokens=owners)
+        return cls(github, gitlab, os.getenv("GITLAB_BASE_URL", "").strip(), github_owner_tokens=owners,
+                   allow_private_http=os.getenv("GITLAB_ALLOW_PRIVATE_HTTP", "").strip().lower() == "true")
 
     def _github_token_for(self, project: str) -> str:
         owner = project.split("/", 2)[1].lower()
@@ -88,7 +98,7 @@ class ReviewAPI:
             path = project[len(self.prefix) + 1:]
             if "/" not in path:
                 return None  # Require a namespace, never interpret a path as a numeric project ID.
-            return (f"https://{self.gitlab_host}{self.prefix}/api/v4/projects/"
+            return (f"{self.gitlab_scheme}://{self.gitlab_host}{self.prefix}/api/v4/projects/"
                     f"{quote(path, safe='')}/merge_requests/{number}")
         return None
 
